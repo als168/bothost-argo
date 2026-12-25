@@ -107,7 +107,55 @@ function dialUpstream(line, host, port) {
   });
 }
 
+const crypto = require('crypto');
+
+function subToken(line) {
+  return crypto.createHash('sha256').update(line.uuid).digest('hex').slice(0, 32);
+}
+
+function serveSubscription(req, res, url) {
+  const token = url.pathname.split('/')[2] || '';
+  const entry = Object.entries(lines).find(([, line]) => subToken(line) === token);
+  if (!entry) { res.writeHead(404); res.end('not found'); return; }
+  const [path, line] = entry;
+  const host = req.headers.host || 'localhost';
+  const name = 'US家宽';
+  if (url.searchParams.get('format') === 'clash') {
+    const yaml = [
+      'proxies:',
+      `  - name: "${name}"`,
+      '    type: vless',
+      `    server: ${host}`,
+      '    port: 443',
+      `    uuid: ${line.uuid}`,
+      '    network: ws',
+      '    tls: true',
+      `    servername: ${host}`,
+      '    ws-opts:',
+      `      path: ${path}`,
+      '      headers:',
+      `        Host: ${host}`,
+      'proxy-groups:',
+      '  - name: "家宽"',
+      '    type: select',
+      '    proxies:',
+      `      - "${name}"`,
+      'rules:',
+      '  - MATCH,家宽',
+      '',
+    ].join('\n');
+    res.writeHead(200, { 'Content-Type': 'text/yaml; charset=utf-8' });
+    res.end(yaml);
+    return;
+  }
+  const link = `vless://${line.uuid}@${host}:443?encryption=none&security=tls&type=ws&host=${host}&path=${encodeURIComponent(path)}#${encodeURIComponent(name)}`;
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(Buffer.from(link + '\n').toString('base64') + '\n');
+}
+
 const server = http.createServer((req, res) => {
+  const url = new URL(req.url || '/', 'http://localhost');
+  if (url.pathname.startsWith('/sub/')) { serveSubscription(req, res, url); return; }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end('<!doctype html><title>notes</title><p>ok</p>');
 });
