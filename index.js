@@ -153,9 +153,68 @@ function serveSubscription(req, res, url) {
   res.end(Buffer.from(link + '\n').toString('base64') + '\n');
 }
 
+let healthCache = { at: 0, upstream_ok: null };
+async function probeUpstream() {
+  const entry = Object.values(lines)[0];
+  if (!entry) return false;
+  try {
+    const { sock, leftover } = await dialUpstream(entry, 'ip-api.com', 80);
+    const ok = await new Promise((resolve) => {
+      let buf = leftover;
+      const timer = setTimeout(() => resolve(false), 15000);
+      const check = () => {
+        if (buf.toString('latin1').includes('200')) { clearTimeout(timer); resolve(true); }
+      };
+      sock.on('data', (d) => { buf = Buffer.concat([buf, d]); check(); });
+      sock.on('error', () => { clearTimeout(timer); resolve(false); });
+      sock.write('GET /json/?fields=status HTTP/1.1\r\nHost: ip-api.com\r\nConnection: close\r\n\r\n');
+      check();
+    });
+    sock.destroy();
+    return ok;
+  } catch { return false; }
+}
+
+async function serveHealth(res) {
+  const now = Date.now();
+  if (now - healthCache.at > 10 * 60 * 1000) {
+    healthCache = { at: now, upstream_ok: await probeUpstream() };
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, lines: Object.keys(lines).length, upstream_ok: healthCache.upstream_ok, checked_at: new Date(healthCache.at).toISOString() }));
+}
+
+function adminToken(line) {
+  return crypto.createHash('sha256').update('admin:' + line.uuid).digest('hex').slice(0, 32);
+}
+
+function serveAdmin(req, res, url) {
+  const token = url.pathname.split('/')[2] || '';
+  const entry = Object.values(lines).find((line) => adminToken(line) === token);
+  if (!entry || req.method !== 'POST') { res.writeHead(404); res.end('not found'); return; }
+  let body = '';
+  req.on('data', (d) => { body += d; if (body.length > 4096) req.destroy(); });
+  req.on('end', () => {
+    try {
+      const cfg = JSON.parse(body);
+      if (!cfg.ur_host) throw new Error('ur_host required');
+      entry.ur_host = String(cfg.ur_host);
+      entry.ur_port = parseInt(cfg.ur_port, 10) || 443;
+      healthCache = { at: 0, upstream_ok: null };
+      console.log(`line ${entry.id} upstream updated`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    } catch {
+      res.writeHead(400); res.end('bad request');
+    }
+  });
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || '/', 'http://localhost');
   if (url.pathname.startsWith('/sub/')) { serveSubscription(req, res, url); return; }
+  if (url.pathname === '/healthz') { serveHealth(res); return; }
+  if (url.pathname.startsWith('/admin/')) { serveAdmin(req, res, url); return; }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end('<!doctype html><title>notes</title><p>ok</p>');
 });
