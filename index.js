@@ -9,6 +9,11 @@ const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
 let lines = {}; // path -> { id, uuid, ur_host, ur_port }
+let urApiKey = null;
+let proxyClientId = null;
+const heal = { country: 'US', failRounds: 0, lastRedrawAt: null, exitCity: null, exitIsp: null, running: false };
+const COUNTRY_ORDER = ['US', 'CA', 'GB', 'AU', 'DE', 'NL', 'JP', 'SG'];
+const COUNTRY_NAMES = { US: 'United States', CA: 'Canada', GB: 'United Kingdom', AU: 'Australia', DE: 'Germany', NL: 'Netherlands', JP: 'Japan', SG: 'Singapore' };
 
 function loadConfigObject(cfg) {
   const next = {};
@@ -18,7 +23,10 @@ function loadConfigObject(cfg) {
     }
   }
   lines = next;
-  console.log(`config loaded: ${Object.keys(lines).length} line(s)`);
+  urApiKey = cfg.ur_api_key || null;
+  proxyClientId = cfg.proxy_client_id || proxyClientId;
+  if (cfg.country && COUNTRY_NAMES[cfg.country]) heal.country = cfg.country;
+  console.log(`config loaded: ${Object.keys(lines).length} line(s), self-heal ${urApiKey ? 'on' : 'off'}`);
 }
 
 async function refreshConfig() {
@@ -181,7 +189,7 @@ async function serveHealth(res) {
     healthCache = { at: now, upstream_ok: await probeUpstream() };
   }
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ok: true, lines: Object.keys(lines).length, upstream_ok: healthCache.upstream_ok, checked_at: new Date(healthCache.at).toISOString() }));
+  res.end(JSON.stringify({ ok: true, lines: Object.keys(lines).length, upstream_ok: healthCache.upstream_ok, checked_at: new Date(healthCache.at).toISOString(), self_heal: { enabled: !!urApiKey, country: heal.country, fail_rounds: heal.failRounds, last_redraw_at: heal.lastRedrawAt, exit_city: heal.exitCity, exit_isp: heal.exitIsp } }));
 }
 
 function adminToken(line) {
@@ -279,7 +287,187 @@ function handleConnection(ws, line) {
   ws.on('error', closeAll);
 }
 
+// ---- self-healing: probe exit, redraw pinned residential provider on death ----
+const HOSTING_WORDS = ['amazon', 'aws', 'azure', 'microsoft', 'digitalocean', 'linode', 'vultr', 'ovh', 'hetzner', 'oracle', 'alibaba', 'tencent', 'cloudflare', 'akamai', 'fastly', 'hosting', 'datacenter', 'data center', 'colo', 'vps', 'google cloud', 'gcp', 'leaseweb', 'm247', 'datacamp', 'cdn77', 'psychz', 'quadranet', 'sharktech', 'frantech', 'buyvm', 'hostwinds', 'colocrossing', 'constant company', 'choopa', 'tzulo', 'cogent'];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function fetchViaUpstream(line, host, port, useTls, path) {
+  const { sock, leftover } = await dialUpstream(line, host, port);
+  return new Promise((resolve) => {
+    let buf = leftover;
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; try { sock.destroy(); } catch {} resolve(v); } };
+    const timer = setTimeout(() => finish(null), 30000);
+    const stream = useTls ? tls.connect({ socket: sock, servername: host }) : sock;
+    stream.on('data', (d) => { buf = Buffer.concat([buf, d]); });
+    stream.on('end', () => {
+      clearTimeout(timer);
+      const text = buf.toString('utf8');
+      const status = parseInt((text.split(' ')[1] || '0'), 10);
+      const body = text.split('\r\n\r\n').slice(1).join('\r\n\r\n');
+      finish({ status, body });
+    });
+    stream.on('error', () => { clearTimeout(timer); finish(null); });
+    const send = () => stream.write(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n`);
+    if (useTls) stream.on('secureConnect', send); else send();
+  });
+}
+
+async function exitInfo(line) {
+  try {
+    const r = await fetchViaUpstream(line, 'ip-api.com', 80, false,
+      '/json/?fields=status,country,countryCode,regionName,city,isp,org,as,proxy,hosting,query');
+    if (!r || r.status !== 200) return null;
+    const d = JSON.parse(r.body);
+    return d.status === 'success' ? d : null;
+  } catch { return null; }
+}
+
+function judgeExit(d, country) {
+  if (!d) return ['no exit'];
+  const reasons = [];
+  if (d.countryCode !== country) reasons.push(`country=${d.countryCode}`);
+  if (d.proxy !== false) reasons.push('proxy');
+  if (d.hosting !== false) reasons.push('hosting');
+  const isp = (d.isp || '').toLowerCase();
+  if (!isp.includes('google fiber')) {
+    const hay = `${isp} ${(d.org || '').toLowerCase()} ${(d.as || '').toLowerCase()}`;
+    for (const w of HOSTING_WORDS) if (hay.includes(w)) { reasons.push(`hosting-ish:${w}`); break; }
+  }
+  if (!d.city || !d.isp) reasons.push('missing city/isp');
+  return reasons;
+}
+
+async function urApi(path, body) {
+  const res = await fetch('https://api.bringyour.com' + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${urApiKey}` },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30000),
+  });
+  let data = {};
+  try { data = await res.json(); } catch {}
+  return { status: res.status, data };
+}
+
+function findKey(obj, names) {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const n of names) if (obj[n]) return obj[n];
+  for (const v of Object.values(obj)) { const r = findKey(v, names); if (r) return r; }
+  return null;
+}
+
+async function redrawRound(line) {
+  const country = heal.country;
+  const loc = await urApi('/network/find-provider-locations', { query: COUNTRY_NAMES[country] });
+  if (loc.status !== 200) { console.log(`heal: locations HTTP ${loc.status}`); return false; }
+  const target = (loc.data.locations || []).find((l) => l.location_type === 'country' &&
+    (l.country_code === country || (l.name || '').toLowerCase().includes(COUNTRY_NAMES[country].toLowerCase())));
+  if (!target) { console.log('heal: no country location'); return false; }
+  const prov = await urApi('/network/find-providers2', { specs: [{ location_id: target.location_id }], count: 30 });
+  if (prov.status !== 200) { console.log(`heal: providers HTTP ${prov.status}`); return false; }
+  let providers = (prov.data.providers || []).sort((a, b) =>
+    (b.estimated_bytes_per_second || 0) - (a.estimated_bytes_per_second || 0));
+  const seenCities = new Set();
+  providers = providers.filter((p) => {
+    const city = ((p.location || {}).city || '').toLowerCase();
+    if (city && seenCities.has(city)) return false;
+    if (city) seenCities.add(city);
+    return true;
+  });
+  let lastCreate = 0;
+  for (const p of providers.slice(0, 5)) {
+    const wait = 13000 - (Date.now() - lastCreate);
+    if (lastCreate && wait > 0) await sleep(wait);
+    lastCreate = Date.now();
+    const auth = await urApi('/network/auth-client', { proxy_config: { initial_device_state: { location: { connect_location_id: { client_id: p.client_id } } } } });
+    if (auth.status !== 200) {
+      console.log(`heal: auth-client HTTP ${auth.status}`);
+      if ([401, 403, 429].includes(auth.status)) return false;
+      continue;
+    }
+    const httpsUrl = findKey(auth.data, ['https_proxy_url']);
+    let newClientId = null;
+    for (const cand of [auth.data.client_id, (auth.data.proxy_config_result || {}).client_id, findKey(auth.data, ['client_id'])]) {
+      if (cand && cand !== p.client_id) { newClientId = cand; break; }
+    }
+    const removeNew = async () => { if (newClientId) await urApi('/network/remove-client', { client_id: newClientId }).catch(() => {}); };
+    if (!httpsUrl) { await removeNew(); continue; }
+    let u;
+    try { u = new URL(httpsUrl); } catch { await removeNew(); continue; }
+    const candidate = { ur_host: u.hostname, ur_port: parseInt(u.port, 10) || 443 };
+    let info = null;
+    for (const preWait of [5000, 20000, 20000]) {
+      await sleep(preWait);
+      info = await exitInfo(candidate);
+      if (info) break;
+    }
+    if (!info || judgeExit(info, country).length) {
+      console.log(`heal: candidate rejected ${info ? judgeExit(info, country).join(',') : 'no exit'}`);
+      await removeNew(); continue;
+    }
+    await sleep(4000);
+    const info2 = await exitInfo(candidate);
+    if (!info2 || info2.query !== info.query) { await removeNew(); continue; }
+    const g = await fetchViaUpstream(candidate, 'www.google.com', 443, true, '/generate_204').catch(() => null);
+    const x = await fetchViaUpstream(candidate, 'x.com', 443, true, '/').catch(() => null);
+    if (!g || g.status !== 204 || !x || x.status !== 200) { await removeNew(); continue; }
+    const oldClientId = proxyClientId;
+    line.ur_host = candidate.ur_host;
+    line.ur_port = candidate.ur_port;
+    proxyClientId = newClientId;
+    heal.exitCity = info.city; heal.exitIsp = info.isp;
+    heal.lastRedrawAt = new Date().toISOString();
+    healthCache = { at: Date.now(), upstream_ok: true };
+    if (oldClientId && oldClientId !== newClientId) {
+      await urApi('/network/remove-client', { client_id: oldClientId }).catch(() => {});
+    }
+    console.log(`heal: rebound exit ${info.city} ${info.isp}`);
+    return true;
+  }
+  return false;
+}
+
+async function healPatrol() {
+  if (!urApiKey || heal.running) return;
+  const line = Object.values(lines)[0];
+  if (!line) return;
+  heal.running = true;
+  try {
+    const info = await exitInfo(line);
+    if (info && !judgeExit(info, heal.country).length) {
+      heal.exitCity = info.city; heal.exitIsp = info.isp;
+      healthCache = { at: Date.now(), upstream_ok: true };
+      return;
+    }
+    console.log('heal: exit unhealthy, confirming');
+    await sleep(60000);
+    const info2 = await exitInfo(line);
+    if (info2 && !judgeExit(info2, heal.country).length) {
+      healthCache = { at: Date.now(), upstream_ok: true };
+      return;
+    }
+    healthCache = { at: Date.now(), upstream_ok: false };
+    const ok = await redrawRound(line);
+    if (ok) { heal.failRounds = 0; return; }
+    heal.failRounds += 1;
+    console.log(`heal: redraw round failed (${heal.failRounds})`);
+    if (heal.failRounds >= 3) {
+      const idx = COUNTRY_ORDER.indexOf(heal.country);
+      heal.country = COUNTRY_ORDER[(idx + 1) % COUNTRY_ORDER.length];
+      heal.failRounds = 0;
+      console.log(`heal: rotating country to ${heal.country}`);
+    }
+  } catch (e) {
+    console.log(`heal: patrol error ${e.message}`);
+  } finally {
+    heal.running = false;
+  }
+}
+
 refreshConfig().then(() => {
   server.listen(PORT, () => console.log(`listening on ${PORT}`));
+  setTimeout(healPatrol, 30000);
+  setInterval(healPatrol, 10 * 60 * 1000);
 });
 if (!process.env.CONFIG_JSON) setInterval(refreshConfig, 5 * 60 * 1000);
