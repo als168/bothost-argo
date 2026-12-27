@@ -437,6 +437,7 @@ async function healPatrol() {
     const info = await exitInfo(line);
     if (info && !judgeExit(info, heal.country).length) {
       heal.exitCity = info.city; heal.exitIsp = info.isp;
+      heal.failRounds = 0;
       healthCache = { at: Date.now(), upstream_ok: true };
       return;
     }
@@ -444,6 +445,8 @@ async function healPatrol() {
     await sleep(60000);
     const info2 = await exitInfo(line);
     if (info2 && !judgeExit(info2, heal.country).length) {
+      heal.exitCity = info2.city; heal.exitIsp = info2.isp;
+      heal.failRounds = 0;
       healthCache = { at: Date.now(), upstream_ok: true };
       return;
     }
