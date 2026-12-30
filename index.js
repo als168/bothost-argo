@@ -359,6 +359,14 @@ function findKey(obj, names) {
 
 async function redrawRound(line) {
   const country = heal.country;
+  // Free plan allows 1 active proxy: delete the dead old one BEFORE creating
+  // a new one, otherwise auth-client returns client_limit_exceeded forever.
+  if (proxyClientId) {
+    const oldId = proxyClientId;
+    proxyClientId = null;
+    await urApi('/network/remove-client', { client_id: oldId }).catch(() => {});
+    console.log('heal: removed old proxy before redraw');
+  }
   const loc = await urApi('/network/find-provider-locations', { query: COUNTRY_NAMES[country] });
   if (loc.status !== 200) { console.log(`heal: locations HTTP ${loc.status}`); return false; }
   const target = (loc.data.locations || []).find((l) => l.location_type === 'country' &&
@@ -385,6 +393,10 @@ async function redrawRound(line) {
       console.log(`heal: auth-client HTTP ${auth.status}`);
       if ([401, 403, 429].includes(auth.status)) return false;
       continue;
+    }
+    if (auth.data && auth.data.error) {
+      console.log(`heal: auth-client error ${auth.data.error.message || auth.data.error.code || 'unknown'}`);
+      return false;
     }
     const httpsUrl = findKey(auth.data, ['https_proxy_url']);
     let newClientId = null;
