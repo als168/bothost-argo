@@ -350,6 +350,16 @@ async function urApi(path, body) {
   return { status: res.status, data };
 }
 
+async function urApiGet(path) {
+  const res = await fetch('https://api.bringyour.com' + path, {
+    headers: { Authorization: `Bearer ${urApiKey}` },
+    signal: AbortSignal.timeout(30000),
+  });
+  let data = {};
+  try { data = await res.json(); } catch {}
+  return { status: res.status, data };
+}
+
 function findKey(obj, names) {
   if (!obj || typeof obj !== 'object') return null;
   for (const n of names) if (obj[n]) return obj[n];
@@ -361,12 +371,21 @@ async function redrawRound(line) {
   const country = heal.country;
   // Free plan allows 1 active proxy: delete the dead old one BEFORE creating
   // a new one, otherwise auth-client returns client_limit_exceeded forever.
-  if (proxyClientId) {
-    const oldId = proxyClientId;
-    proxyClientId = null;
-    await urApi('/network/remove-client', { client_id: oldId }).catch(() => {});
-    console.log('heal: removed old proxy before redraw');
+  // The runtime-drawn proxy id is not in CONFIG_JSON, so after a restart the
+  // config id alone cannot free the slot. List account proxies and delete all.
+  const listed = await urApiGet('/network/proxies').catch(() => null);
+  const rows = (listed && listed.data && (listed.data.clients || listed.data.proxies)) || [];
+  const ids = new Set();
+  if (proxyClientId) ids.add(proxyClientId);
+  for (const row of rows) {
+    const cid = row.client_id || (row.proxy_client || {}).client_id;
+    if (cid) ids.add(cid);
   }
+  proxyClientId = null;
+  for (const oldId of ids) {
+    await urApi('/network/remove-client', { client_id: oldId }).catch(() => {});
+  }
+  if (ids.size) console.log(`heal: removed ${ids.size} old prox${ids.size > 1 ? 'ies' : 'y'} before redraw`);
   const loc = await urApi('/network/find-provider-locations', { query: COUNTRY_NAMES[country] });
   if (loc.status !== 200) { console.log(`heal: locations HTTP ${loc.status}`); return false; }
   const target = (loc.data.locations || []).find((l) => l.location_type === 'country' &&
