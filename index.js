@@ -384,7 +384,10 @@ async function redrawRound(line) {
     return true;
   });
   let lastCreate = 0;
-  for (const p of providers.slice(0, 5)) {
+  // Fastest providers are mostly datacenter exits; rotate deeper each round.
+  const offset = (heal.failRounds * 5) % Math.max(providers.length, 1);
+  const candidates = providers.slice(offset, offset + 8);
+  for (const p of candidates) {
     const wait = 13000 - (Date.now() - lastCreate);
     if (lastCreate && wait > 0) await sleep(wait);
     lastCreate = Date.now();
